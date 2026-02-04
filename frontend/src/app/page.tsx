@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
+import { WalletButton, useWallet } from '@/components/WalletProvider';
 
 const API = 'http://localhost:3001';
 
@@ -502,11 +503,15 @@ export default function Home() {
         }
       `}</style>
 
-      <div className="text-center mb-6">
-        <h1 className="text-4xl md:text-5xl font-black bg-gradient-to-r from-red-500 via-orange-500 to-yellow-500 bg-clip-text text-transparent">
-          ⚔️ MOLT ARENA
-        </h1>
-        <p className="text-gray-500 text-sm mt-1">AI Battle Royale • Provably Fair • $ARENA</p>
+      {/* Header with Wallet */}
+      <div className="max-w-7xl mx-auto flex justify-between items-center mb-6">
+        <div>
+          <h1 className="text-4xl md:text-5xl font-black bg-gradient-to-r from-red-500 via-orange-500 to-yellow-500 bg-clip-text text-transparent">
+            ⚔️ MOLT ARENA
+          </h1>
+          <p className="text-gray-500 text-sm mt-1">AI Battle Royale • Provably Fair • $ARENA</p>
+        </div>
+        <WalletButton />
       </div>
 
       <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-4">
