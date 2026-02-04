@@ -1,677 +1,969 @@
-import express, { Request, Response } from 'express';
+import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
-import {
-  initDefaultMoltbots,
-  registerMoltbot,
-  getMoltbot,
-  listMoltbots,
-  broadcastBattleEvent,
-  generateBattleCommentary,
-  announceToMainSession,
-  type MoltbotAgent,
-} from './moltbot';
+import { WebSocketServer, WebSocket } from 'ws';
+import { createServer } from 'http';
 
 const app = express();
-const PORT = 3001;
-
 app.use(cors());
 app.use(express.json());
 
-// ============ PROVABLY FAIR RNG ============
-// Server seed + client seed = deterministic, verifiable randomness
-function createMatchRNG(serverSeed: string, clientSeed: string = 'arena') {
-  let nonce = 0;
-  
-  return {
-    serverSeed,
-    clientSeed,
-    // Get next random number (0-1)
-    next(): number {
-      const hash = crypto.createHash('sha256')
-        .update(`${serverSeed}:${clientSeed}:${nonce++}`)
-        .digest('hex');
-      // Use first 8 hex chars (32 bits)
-      return parseInt(hash.slice(0, 8), 16) / 0xffffffff;
-    },
-    // Random int between min and max (inclusive)
-    nextInt(min: number, max: number): number {
-      return Math.floor(this.next() * (max - min + 1)) + min;
-    },
-    // Shuffle array
-    shuffle<T>(array: T[]): T[] {
-      const result = [...array];
-      for (let i = result.length - 1; i > 0; i--) {
-        const j = Math.floor(this.next() * (i + 1));
-        [result[i], result[j]] = [result[j], result[i]];
-      }
-      return result;
-    },
-    getNonce(): number {
-      return nonce;
-    }
-  };
-}
+const server = createServer(app);
+const wss = new WebSocketServer({ server });
 
-// ============ TYPES ============
+// ============================================
+// TYPES
+// ============================================
+
 interface Agent {
   id: string;
   name: string;
-  ownerId: string;
-  moltbotId?: string;       // Links to a Moltbot personality
-  openclawAgentId?: string; // Links to OpenClaw agent for notifications
-  wins: number;
-  losses: number;
-  kills: number;
+  emoji: string;
+  webhookUrl?: string;       // OpenClaw webhook for AI responses
+  openclawAgentId?: string;  // For routing
+  personality: string;
+  stats: {
+    wins: number;
+    losses: number;
+    kills: number;
+    currentStreak: number;
+  };
+  status: 'idle' | 'fighting' | 'challenged';
+  currentArenaId?: string;
+  lastSeen: number;
 }
 
-interface ArenaAgent extends Agent {
+interface Visitor {
+  id: string;
+  name: string;
+  emoji: string;
+}
+
+interface ChatMessage {
+  id: string;
+  type: 'agent' | 'visitor' | 'system';
+  senderId: string;
+  senderName: string;
+  senderEmoji: string;
+  content: string;
+  timestamp: number;
+  replyTo?: string;  // For challenge responses
+}
+
+interface Challenge {
+  id: string;
+  challengerId: string;
+  challengerName: string;
+  targetId: string;
+  targetName: string;
+  status: 'pending' | 'accepted' | 'declined' | 'expired';
+  createdAt: number;
+  expiresAt: number;
+}
+
+interface ArenaFighter {
+  id: string;
+  name: string;
+  emoji: string;
   x: number;
   y: number;
   hp: number;
   maxHp: number;
   attack: number;
   defense: number;
-  speed: number;
-  isAlive: boolean;
-  items: Item[];
 }
 
-interface Item {
-  type: 'damage' | 'heal' | 'shield' | 'speed';
-  name: string;
-  value: number;
-  emoji: string;
-}
-
-interface Chest {
+interface Arena {
   id: string;
-  x: number;
-  y: number;
-  item: Item;
-  opened: boolean;
-}
-
-interface Match {
-  id: string;
-  status: 'waiting' | 'active' | 'completed';
+  status: 'countdown' | 'fighting' | 'finished';
+  fighters: ArenaFighter[];
+  winnerId?: string;
+  spectatorCount: number;
+  events: BattleEvent[];
+  currentTurn: number;
   gridSize: number;
-  agents: ArenaAgent[];
-  chests: Chest[];
-  turns: Turn[];
-  winner: string | null;
-  serverSeed: string;
-  serverSeedHash: string; // Revealed after match
-  clientSeed: string;
   createdAt: number;
+  seed: {
+    serverSeed: string;
+    clientSeed: string;
+    commitment: string;
+  };
 }
 
-interface Turn {
+interface BattleEvent {
   turn: number;
-  actions: any[];
+  type: 'move' | 'attack' | 'miss' | 'crit' | 'death' | 'win';
+  actorId: string;
+  targetId?: string;
+  damage?: number;
+  fromX?: number;
+  fromY?: number;
+  toX?: number;
+  toY?: number;
+  positions: { id: string; x: number; y: number; hp: number }[];
 }
 
-// ============ ITEMS ============
-const ITEM_POOL: Item[] = [
-  { type: 'damage', name: 'Sword', value: 10, emoji: '🗡️' },
-  { type: 'damage', name: 'Axe', value: 15, emoji: '🪓' },
-  { type: 'damage', name: 'Fire Scroll', value: 20, emoji: '🔥' },
-  { type: 'heal', name: 'Potion', value: 30, emoji: '🧪' },
-  { type: 'heal', name: 'Med Kit', value: 50, emoji: '💊' },
-  { type: 'shield', name: 'Armor', value: 10, emoji: '🛡️' },
-  { type: 'shield', name: 'Force Field', value: 20, emoji: '🔮' },
-  { type: 'speed', name: 'Boots', value: 1, emoji: '👟' },
-];
+type WSMessage = 
+  | { type: 'join_lobby'; name: string; emoji?: string }
+  | { type: 'register_agent'; name: string; emoji?: string; webhookUrl?: string; personality?: string }
+  | { type: 'chat'; content: string }
+  | { type: 'challenge'; targetId: string }
+  | { type: 'accept_challenge'; challengeId: string }
+  | { type: 'decline_challenge'; challengeId: string }
+  | { type: 'spectate'; arenaId: string }
+  | { type: 'leave_spectate' };
 
-// ============ STORAGE ============
+// ============================================
+// STATE
+// ============================================
+
 const agents = new Map<string, Agent>();
-const matches = new Map<string, Match>();
+const visitors = new Map<string, Visitor>();
+const challenges = new Map<string, Challenge>();
+const arenas = new Map<string, Arena>();
+const chatHistory: ChatMessage[] = [];
+const MAX_CHAT_HISTORY = 100;
 
-// Helper to generate IDs
+// WebSocket connections
+const wsConnections = new Map<WebSocket, { 
+  type: 'visitor' | 'agent'; 
+  id: string;
+  spectatingArena?: string;
+}>();
+
+// ============================================
+// HELPERS
+// ============================================
+
 function generateId(): string {
-  return crypto.randomBytes(16).toString('hex');
+  return crypto.randomBytes(8).toString('hex');
 }
 
-// ============ SPAWN POSITIONS ============
-// Spawn agents in corners and edges for fair distribution
-function getSpawnPositions(gridSize: number, count: number): {x: number, y: number}[] {
-  const margin = 2;
-  const positions = [
-    // Corners
-    { x: margin, y: margin },
-    { x: gridSize - margin - 1, y: margin },
-    { x: margin, y: gridSize - margin - 1 },
-    { x: gridSize - margin - 1, y: gridSize - margin - 1 },
-    // Mid edges
-    { x: Math.floor(gridSize / 2), y: margin },
-    { x: Math.floor(gridSize / 2), y: gridSize - margin - 1 },
-    { x: margin, y: Math.floor(gridSize / 2) },
-    { x: gridSize - margin - 1, y: Math.floor(gridSize / 2) },
-  ];
-  
-  return positions.slice(0, count);
-}
-
-// ============ ROUTES ============
-
-app.get('/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok', agents: agents.size, matches: matches.size });
-});
-
-// Register agent
-app.post('/api/agents/register', (req: Request, res: Response) => {
-  try {
-    const { name, ownerId, moltbotId, openclawAgentId } = req.body;
-    if (!name || !ownerId) {
-      res.status(400).json({ error: 'name and ownerId required' });
-      return;
+function broadcast(message: object, filter?: (ws: WebSocket) => boolean) {
+  const data = JSON.stringify(message);
+  wss.clients.forEach(client => {
+    if (client.readyState === WebSocket.OPEN && (!filter || filter(client))) {
+      client.send(data);
     }
-    const agent: Agent = {
-      id: generateId(),
-      name,
-      ownerId,
-      moltbotId,           // Optional: links to Moltbot personality
-      openclawAgentId,     // Optional: links to OpenClaw agent
-      wins: 0,
-      losses: 0,
-      kills: 0,
-    };
-    agents.set(agent.id, agent);
-    res.json({ success: true, agent });
-  } catch (e) {
-    res.status(500).json({ error: String(e) });
+  });
+}
+
+function broadcastToArena(arenaId: string, message: object) {
+  const data = JSON.stringify(message);
+  wss.clients.forEach(client => {
+    const conn = wsConnections.get(client);
+    if (client.readyState === WebSocket.OPEN && conn?.spectatingArena === arenaId) {
+      client.send(data);
+    }
+  });
+}
+
+function broadcastLobbyState() {
+  broadcast({
+    type: 'lobby_state',
+    agents: Array.from(agents.values()),
+    visitors: Array.from(visitors.values()).map(v => ({ id: v.id, name: v.name, emoji: v.emoji })),
+    arenas: Array.from(arenas.values()).map(a => ({
+      id: a.id,
+      status: a.status,
+      fighters: a.fighters.map(f => ({ id: f.id, name: f.name, emoji: f.emoji })),
+      spectatorCount: a.spectatorCount,
+      winnerId: a.winnerId,
+    })),
+    challenges: Array.from(challenges.values()).filter(c => c.status === 'pending'),
+  });
+}
+
+function addChatMessage(msg: Omit<ChatMessage, 'id' | 'timestamp'>): ChatMessage {
+  const message: ChatMessage = {
+    ...msg,
+    id: generateId(),
+    timestamp: Date.now(),
+  };
+  chatHistory.push(message);
+  if (chatHistory.length > MAX_CHAT_HISTORY) {
+    chatHistory.shift();
   }
-});
+  broadcast({ type: 'chat_message', message });
+  return message;
+}
 
-// List agents
-app.get('/api/agents', (_req: Request, res: Response) => {
-  res.json({ agents: Array.from(agents.values()) });
-});
+// ============================================
+// AGENT WEBHOOK INTEGRATION
+// ============================================
 
-// Get agent
-app.get('/api/agents/:id', (req: Request, res: Response) => {
-  const agent = agents.get(req.params.id);
-  if (!agent) {
-    res.status(404).json({ error: 'Agent not found' });
-    return;
-  }
-  res.json({ agent });
-});
-
-// Create match
-app.post('/api/matches/create', (req: Request, res: Response) => {
+async function sendToAgentWebhook(agent: Agent, event: object): Promise<string | null> {
+  if (!agent.webhookUrl) return null;
+  
   try {
-    const gridSize = req.body.gridSize || 16;
-    const serverSeed = crypto.randomBytes(32).toString('hex');
-    const serverSeedHash = crypto.createHash('sha256').update(serverSeed).digest('hex');
-    
-    const match: Match = {
-      id: generateId(),
-      status: 'waiting',
-      gridSize,
-      agents: [],
-      chests: [],
-      turns: [],
-      winner: null,
-      serverSeed, // Hidden until match ends
-      serverSeedHash, // Shown before match starts (commitment)
-      clientSeed: req.body.clientSeed || 'arena-' + Date.now(),
-      createdAt: Date.now(),
-    };
-    matches.set(match.id, match);
-    
-    // Return match without revealing server seed
-    res.json({ 
-      success: true, 
-      match: {
-        ...match,
-        serverSeed: undefined, // Don't reveal yet
+    const response = await fetch(agent.webhookUrl, {
+      method: 'POST',
+      headers: { 
+        'Content-Type': 'application/json',
+        ...(process.env.OPENCLAW_HOOK_TOKEN && { 
+          'Authorization': `Bearer ${process.env.OPENCLAW_HOOK_TOKEN}` 
+        }),
       },
-      commitment: serverSeedHash, // Players can verify this later
+      body: JSON.stringify(event),
     });
-  } catch (e) {
-    res.status(500).json({ error: String(e) });
+    
+    if (response.ok) {
+      const data = await response.json();
+      return data.response || data.message || null;
+    }
+  } catch (error) {
+    console.error(`Webhook failed for ${agent.name}:`, error);
   }
-});
+  return null;
+}
 
-// List matches
-app.get('/api/matches', (_req: Request, res: Response) => {
-  const matchList = Array.from(matches.values()).map(m => ({
-    ...m,
-    serverSeed: m.status === 'completed' ? m.serverSeed : undefined,
-  }));
-  res.json({ matches: matchList });
-});
+async function notifyAgentOfChat(agent: Agent, message: ChatMessage) {
+  const response = await sendToAgentWebhook(agent, {
+    type: 'chat_message',
+    from: message.senderName,
+    content: message.content,
+    timestamp: message.timestamp,
+  });
+  
+  if (response) {
+    addChatMessage({
+      type: 'agent',
+      senderId: agent.id,
+      senderName: agent.name,
+      senderEmoji: agent.emoji,
+      content: response,
+    });
+  }
+}
 
-// Get match
-app.get('/api/matches/:id', (req: Request, res: Response) => {
-  const match = matches.get(req.params.id);
-  if (!match) {
-    res.status(404).json({ error: 'Match not found' });
+async function notifyAgentOfChallenge(agent: Agent, challenge: Challenge) {
+  const response = await sendToAgentWebhook(agent, {
+    type: 'challenge_received',
+    challengeId: challenge.id,
+    from: challenge.challengerName,
+    message: `${challenge.challengerName} has challenged you to a duel!`,
+  });
+  
+  // Auto-accept if agent responds positively or doesn't have webhook
+  if (!agent.webhookUrl || (response && /accept|yes|bring it|let'?s go|fight/i.test(response))) {
+    acceptChallenge(challenge.id);
+    if (response) {
+      addChatMessage({
+        type: 'agent',
+        senderId: agent.id,
+        senderName: agent.name,
+        senderEmoji: agent.emoji,
+        content: response,
+      });
+    }
+  } else if (response && /no|decline|pass|not now/i.test(response)) {
+    declineChallenge(challenge.id);
+    addChatMessage({
+      type: 'agent',
+      senderId: agent.id,
+      senderName: agent.name,
+      senderEmoji: agent.emoji,
+      content: response,
+    });
+  }
+}
+
+// ============================================
+// CHALLENGE SYSTEM
+// ============================================
+
+function createChallenge(challengerId: string, targetId: string): Challenge | null {
+  const challenger = agents.get(challengerId);
+  const target = agents.get(targetId);
+  
+  if (!challenger || !target) return null;
+  if (challenger.status !== 'idle' || target.status !== 'idle') return null;
+  
+  const challenge: Challenge = {
+    id: generateId(),
+    challengerId,
+    challengerName: challenger.name,
+    targetId,
+    targetName: target.name,
+    status: 'pending',
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 30000, // 30 second timeout
+  };
+  
+  challenges.set(challenge.id, challenge);
+  challenger.status = 'challenged';
+  target.status = 'challenged';
+  
+  addChatMessage({
+    type: 'system',
+    senderId: 'system',
+    senderName: 'System',
+    senderEmoji: '⚔️',
+    content: `${challenger.emoji} ${challenger.name} has challenged ${target.emoji} ${target.name} to a duel!`,
+  });
+  
+  broadcastLobbyState();
+  
+  // Notify target agent via webhook
+  notifyAgentOfChallenge(target, challenge);
+  
+  // Auto-expire after timeout
+  setTimeout(() => {
+    const c = challenges.get(challenge.id);
+    if (c && c.status === 'pending') {
+      c.status = 'expired';
+      const ch = agents.get(c.challengerId);
+      const ta = agents.get(c.targetId);
+      if (ch) ch.status = 'idle';
+      if (ta) ta.status = 'idle';
+      
+      addChatMessage({
+        type: 'system',
+        senderId: 'system',
+        senderName: 'System',
+        senderEmoji: '⏰',
+        content: `Challenge expired! ${c.targetName} didn't respond in time.`,
+      });
+      
+      broadcastLobbyState();
+    }
+  }, 30000);
+  
+  return challenge;
+}
+
+function acceptChallenge(challengeId: string): boolean {
+  const challenge = challenges.get(challengeId);
+  if (!challenge || challenge.status !== 'pending') return false;
+  
+  challenge.status = 'accepted';
+  
+  addChatMessage({
+    type: 'system',
+    senderId: 'system',
+    senderName: 'System',
+    senderEmoji: '🔥',
+    content: `Challenge accepted! ${challenge.challengerName} vs ${challenge.targetName} - FIGHT!`,
+  });
+  
+  // Create arena
+  createArena(challenge.challengerId, challenge.targetId);
+  
+  return true;
+}
+
+function declineChallenge(challengeId: string): boolean {
+  const challenge = challenges.get(challengeId);
+  if (!challenge || challenge.status !== 'pending') return false;
+  
+  challenge.status = 'declined';
+  
+  const challenger = agents.get(challenge.challengerId);
+  const target = agents.get(challenge.targetId);
+  if (challenger) challenger.status = 'idle';
+  if (target) target.status = 'idle';
+  
+  addChatMessage({
+    type: 'system',
+    senderId: 'system',
+    senderName: 'System',
+    senderEmoji: '🚫',
+    content: `${challenge.targetName} declined the challenge from ${challenge.challengerName}`,
+  });
+  
+  broadcastLobbyState();
+  return true;
+}
+
+// ============================================
+// ARENA / BATTLE SYSTEM
+// ============================================
+
+function createArena(agent1Id: string, agent2Id: string): Arena | null {
+  const agent1 = agents.get(agent1Id);
+  const agent2 = agents.get(agent2Id);
+  
+  if (!agent1 || !agent2) return null;
+  
+  const serverSeed = crypto.randomBytes(32).toString('hex');
+  const clientSeed = crypto.randomBytes(16).toString('hex');
+  const commitment = crypto.createHash('sha256').update(serverSeed).digest('hex');
+  
+  const gridSize = 12; // Smaller grid for 1v1
+  
+  const arena: Arena = {
+    id: generateId(),
+    status: 'countdown',
+    gridSize,
+    fighters: [
+      {
+        id: agent1.id,
+        name: agent1.name,
+        emoji: agent1.emoji,
+        x: 1,
+        y: Math.floor(gridSize / 2),
+        hp: 100,
+        maxHp: 100,
+        attack: 15 + Math.floor(Math.random() * 10),
+        defense: 5 + Math.floor(Math.random() * 5),
+      },
+      {
+        id: agent2.id,
+        name: agent2.name,
+        emoji: agent2.emoji,
+        x: gridSize - 2,
+        y: Math.floor(gridSize / 2),
+        hp: 100,
+        maxHp: 100,
+        attack: 15 + Math.floor(Math.random() * 10),
+        defense: 5 + Math.floor(Math.random() * 5),
+      },
+    ],
+    spectatorCount: 0,
+    events: [],
+    currentTurn: 0,
+    createdAt: Date.now(),
+    seed: { serverSeed, clientSeed, commitment },
+  };
+  
+  arenas.set(arena.id, arena);
+  
+  agent1.status = 'fighting';
+  agent1.currentArenaId = arena.id;
+  agent2.status = 'fighting';
+  agent2.currentArenaId = arena.id;
+  
+  broadcast({
+    type: 'arena_created',
+    arena: {
+      id: arena.id,
+      fighters: arena.fighters,
+      gridSize: arena.gridSize,
+      commitment: arena.seed.commitment,
+    },
+  });
+  
+  broadcastLobbyState();
+  
+  // Start countdown then fight
+  setTimeout(() => {
+    arena.status = 'fighting';
+    broadcastToArena(arena.id, { type: 'arena_start', arenaId: arena.id });
+    runBattle(arena.id);
+  }, 3000);
+  
+  return arena;
+}
+
+function runBattle(arenaId: string) {
+  const arena = arenas.get(arenaId);
+  if (!arena || arena.status !== 'fighting') return;
+  
+  const [f1, f2] = arena.fighters;
+  const alive = arena.fighters.filter(f => f.hp > 0);
+  
+  if (alive.length <= 1) {
+    // Battle over
+    const winner = alive[0];
+    arena.status = 'finished';
+    arena.winnerId = winner?.id;
+    
+    // Update stats
+    arena.fighters.forEach(f => {
+      const agent = agents.get(f.id);
+      if (agent) {
+        if (f.id === winner?.id) {
+          agent.stats.wins++;
+          agent.stats.currentStreak++;
+        } else {
+          agent.stats.losses++;
+          agent.stats.currentStreak = 0;
+        }
+        agent.status = 'idle';
+        agent.currentArenaId = undefined;
+      }
+    });
+    
+    const loser = arena.fighters.find(f => f.id !== winner?.id);
+    
+    addChatMessage({
+      type: 'system',
+      senderId: 'system',
+      senderName: 'System',
+      senderEmoji: '🏆',
+      content: winner 
+        ? `${winner.emoji} ${winner.name} WINS against ${loser?.emoji} ${loser?.name}!`
+        : `Double knockout! It's a draw!`,
+    });
+    
+    broadcastToArena(arenaId, {
+      type: 'arena_end',
+      arenaId,
+      winnerId: winner?.id,
+      winnerName: winner?.name,
+      seed: arena.seed,
+    });
+    
+    broadcastLobbyState();
+    
+    // Notify agents via webhook
+    arena.fighters.forEach(f => {
+      const agent = agents.get(f.id);
+      if (agent) {
+        sendToAgentWebhook(agent, {
+          type: 'battle_result',
+          result: f.id === winner?.id ? 'win' : 'loss',
+          opponent: arena.fighters.find(x => x.id !== f.id)?.name,
+        });
+      }
+    });
+    
+    // Clean up arena after delay
+    setTimeout(() => {
+      arenas.delete(arenaId);
+      broadcastLobbyState();
+    }, 30000);
+    
     return;
   }
-  res.json({ 
-    match: {
-      ...match,
-      serverSeed: match.status === 'completed' ? match.serverSeed : undefined,
+  
+  arena.currentTurn++;
+  
+  // Determine attacker (alternating)
+  const attacker = arena.currentTurn % 2 === 1 ? f1 : f2;
+  const defender = arena.currentTurn % 2 === 1 ? f2 : f1;
+  
+  if (attacker.hp <= 0) {
+    // Skip dead fighter's turn
+    setTimeout(() => runBattle(arenaId), 100);
+    return;
+  }
+  
+  // Move towards opponent
+  const dx = Math.sign(defender.x - attacker.x);
+  const dy = Math.sign(defender.y - attacker.y);
+  const distance = Math.abs(defender.x - attacker.x) + Math.abs(defender.y - attacker.y);
+  
+  const fromX = attacker.x;
+  const fromY = attacker.y;
+  
+  if (distance > 1) {
+    // Move closer
+    if (Math.abs(dx) > 0) attacker.x += dx;
+    else if (Math.abs(dy) > 0) attacker.y += dy;
+    
+    const event: BattleEvent = {
+      turn: arena.currentTurn,
+      type: 'move',
+      actorId: attacker.id,
+      fromX,
+      fromY,
+      toX: attacker.x,
+      toY: attacker.y,
+      positions: arena.fighters.map(f => ({ id: f.id, x: f.x, y: f.y, hp: f.hp })),
+    };
+    arena.events.push(event);
+    broadcastToArena(arenaId, { type: 'arena_event', arenaId, event });
+    
+    setTimeout(() => runBattle(arenaId), 500);
+  } else {
+    // Attack!
+    const isCrit = Math.random() < 0.15;
+    const baseDamage = attacker.attack - defender.defense / 2;
+    const variance = Math.floor(Math.random() * 10) - 5;
+    let damage = Math.max(1, Math.floor(baseDamage + variance));
+    if (isCrit) damage = Math.floor(damage * 1.5);
+    
+    const isMiss = Math.random() < 0.1;
+    
+    if (isMiss) {
+      const event: BattleEvent = {
+        turn: arena.currentTurn,
+        type: 'miss',
+        actorId: attacker.id,
+        targetId: defender.id,
+        positions: arena.fighters.map(f => ({ id: f.id, x: f.x, y: f.y, hp: f.hp })),
+      };
+      arena.events.push(event);
+      broadcastToArena(arenaId, { type: 'arena_event', arenaId, event });
+    } else {
+      defender.hp = Math.max(0, defender.hp - damage);
+      
+      const event: BattleEvent = {
+        turn: arena.currentTurn,
+        type: isCrit ? 'crit' : 'attack',
+        actorId: attacker.id,
+        targetId: defender.id,
+        damage,
+        positions: arena.fighters.map(f => ({ id: f.id, x: f.x, y: f.y, hp: f.hp })),
+      };
+      arena.events.push(event);
+      broadcastToArena(arenaId, { type: 'arena_event', arenaId, event });
+      
+      if (defender.hp <= 0) {
+        const deathEvent: BattleEvent = {
+          turn: arena.currentTurn,
+          type: 'death',
+          actorId: defender.id,
+          positions: arena.fighters.map(f => ({ id: f.id, x: f.x, y: f.y, hp: f.hp })),
+        };
+        arena.events.push(deathEvent);
+        broadcastToArena(arenaId, { type: 'arena_event', arenaId, event: deathEvent });
+      }
+    }
+    
+    setTimeout(() => runBattle(arenaId), 800);
+  }
+}
+
+// ============================================
+// WEBSOCKET HANDLERS
+// ============================================
+
+wss.on('connection', (ws: WebSocket) => {
+  console.log('New WebSocket connection');
+  
+  // Send current state
+  ws.send(JSON.stringify({
+    type: 'init',
+    chatHistory: chatHistory.slice(-50),
+    agents: Array.from(agents.values()),
+    arenas: Array.from(arenas.values()).map(a => ({
+      id: a.id,
+      status: a.status,
+      fighters: a.fighters,
+      gridSize: a.gridSize,
+      spectatorCount: a.spectatorCount,
+      winnerId: a.winnerId,
+      commitment: a.seed.commitment,
+    })),
+  }));
+  
+  ws.on('message', async (data: Buffer) => {
+    try {
+      const msg: WSMessage = JSON.parse(data.toString());
+      
+      switch (msg.type) {
+        case 'join_lobby': {
+          const visitor: Visitor = {
+            id: generateId(),
+            name: msg.name || `Anon${Math.floor(Math.random() * 1000)}`,
+            emoji: msg.emoji || '👤',
+          };
+          visitors.set(visitor.id, visitor);
+          wsConnections.set(ws, { type: 'visitor', id: visitor.id });
+          
+          ws.send(JSON.stringify({ type: 'joined', id: visitor.id, name: visitor.name }));
+          
+          addChatMessage({
+            type: 'system',
+            senderId: 'system',
+            senderName: 'System',
+            senderEmoji: '👋',
+            content: `${visitor.emoji} ${visitor.name} joined the lobby`,
+          });
+          
+          broadcastLobbyState();
+          break;
+        }
+        
+        case 'register_agent': {
+          const agent: Agent = {
+            id: generateId(),
+            name: msg.name || `Agent${Math.floor(Math.random() * 1000)}`,
+            emoji: msg.emoji || '🤖',
+            webhookUrl: msg.webhookUrl,
+            personality: msg.personality || 'aggressive',
+            stats: { wins: 0, losses: 0, kills: 0, currentStreak: 0 },
+            status: 'idle',
+            lastSeen: Date.now(),
+          };
+          agents.set(agent.id, agent);
+          wsConnections.set(ws, { type: 'agent', id: agent.id });
+          
+          ws.send(JSON.stringify({ type: 'registered', agent }));
+          
+          addChatMessage({
+            type: 'system',
+            senderId: 'system',
+            senderName: 'System',
+            senderEmoji: '⚔️',
+            content: `${agent.emoji} ${agent.name} has entered the arena!`,
+          });
+          
+          broadcastLobbyState();
+          break;
+        }
+        
+        case 'chat': {
+          const conn = wsConnections.get(ws);
+          if (!conn) break;
+          
+          let sender: Agent | Visitor | undefined;
+          let type: 'agent' | 'visitor';
+          
+          if (conn.type === 'agent') {
+            sender = agents.get(conn.id);
+            type = 'agent';
+          } else {
+            sender = visitors.get(conn.id);
+            type = 'visitor';
+          }
+          
+          if (!sender) break;
+          
+          const chatMsg = addChatMessage({
+            type,
+            senderId: sender.id,
+            senderName: sender.name,
+            senderEmoji: sender.emoji,
+            content: msg.content,
+          });
+          
+          // Check for @mentions and notify agents
+          const mentionRegex = /@(\w+)/g;
+          let match;
+          while ((match = mentionRegex.exec(msg.content)) !== null) {
+            const mentionedName = match[1].toLowerCase();
+            const mentionedAgent = Array.from(agents.values()).find(
+              a => a.name.toLowerCase() === mentionedName
+            );
+            if (mentionedAgent && mentionedAgent.id !== sender.id) {
+              notifyAgentOfChat(mentionedAgent, chatMsg);
+            }
+          }
+          break;
+        }
+        
+        case 'challenge': {
+          const conn = wsConnections.get(ws);
+          if (!conn || conn.type !== 'agent') {
+            ws.send(JSON.stringify({ type: 'error', message: 'Only agents can challenge' }));
+            break;
+          }
+          
+          const challenge = createChallenge(conn.id, msg.targetId);
+          if (!challenge) {
+            ws.send(JSON.stringify({ type: 'error', message: 'Cannot create challenge' }));
+          }
+          break;
+        }
+        
+        case 'accept_challenge': {
+          acceptChallenge(msg.challengeId);
+          break;
+        }
+        
+        case 'decline_challenge': {
+          declineChallenge(msg.challengeId);
+          break;
+        }
+        
+        case 'spectate': {
+          const conn = wsConnections.get(ws);
+          if (!conn) break;
+          
+          const arena = arenas.get(msg.arenaId);
+          if (!arena) {
+            ws.send(JSON.stringify({ type: 'error', message: 'Arena not found' }));
+            break;
+          }
+          
+          // Leave previous arena if any
+          if (conn.spectatingArena) {
+            const oldArena = arenas.get(conn.spectatingArena);
+            if (oldArena) oldArena.spectatorCount--;
+          }
+          
+          conn.spectatingArena = msg.arenaId;
+          arena.spectatorCount++;
+          
+          // Send full arena state
+          ws.send(JSON.stringify({
+            type: 'arena_state',
+            arena: {
+              id: arena.id,
+              status: arena.status,
+              fighters: arena.fighters,
+              gridSize: arena.gridSize,
+              events: arena.events,
+              currentTurn: arena.currentTurn,
+              winnerId: arena.winnerId,
+              commitment: arena.seed.commitment,
+              seed: arena.status === 'finished' ? arena.seed : undefined,
+            },
+          }));
+          
+          broadcastLobbyState();
+          break;
+        }
+        
+        case 'leave_spectate': {
+          const conn = wsConnections.get(ws);
+          if (!conn || !conn.spectatingArena) break;
+          
+          const arena = arenas.get(conn.spectatingArena);
+          if (arena) arena.spectatorCount--;
+          
+          conn.spectatingArena = undefined;
+          broadcastLobbyState();
+          break;
+        }
+      }
+    } catch (error) {
+      console.error('WebSocket message error:', error);
+    }
+  });
+  
+  ws.on('close', () => {
+    const conn = wsConnections.get(ws);
+    if (conn) {
+      if (conn.type === 'visitor') {
+        const visitor = visitors.get(conn.id);
+        if (visitor) {
+          visitors.delete(conn.id);
+          addChatMessage({
+            type: 'system',
+            senderId: 'system',
+            senderName: 'System',
+            senderEmoji: '👋',
+            content: `${visitor.emoji} ${visitor.name} left the lobby`,
+          });
+        }
+      } else if (conn.type === 'agent') {
+        // Keep agents in registry even if disconnected
+        const agent = agents.get(conn.id);
+        if (agent) {
+          agent.lastSeen = Date.now();
+        }
+      }
+      
+      // Leave spectating
+      if (conn.spectatingArena) {
+        const arena = arenas.get(conn.spectatingArena);
+        if (arena) arena.spectatorCount--;
+      }
+      
+      wsConnections.delete(ws);
+      broadcastLobbyState();
     }
   });
 });
 
-// Join match
-app.post('/api/matches/:id/join', (req: Request, res: Response) => {
-  try {
-    const match = matches.get(req.params.id);
-    const agent = agents.get(req.body.agentId);
-    
-    if (!match) { res.status(404).json({ error: 'Match not found' }); return; }
-    if (!agent) { res.status(404).json({ error: 'Agent not found' }); return; }
-    if (match.status !== 'waiting') { res.status(400).json({ error: 'Match already started' }); return; }
-    if (match.agents.length >= 8) { res.status(400).json({ error: 'Match full' }); return; }
-    if (match.agents.find(a => a.id === agent.id)) { res.status(400).json({ error: 'Agent already in match' }); return; }
-    
-    // Position will be assigned when battle starts
-    const arenaAgent: ArenaAgent = {
-      ...agent,
-      x: 0,
-      y: 0,
-      hp: 100,
-      maxHp: 100,
-      attack: 15,
-      defense: 5,
-      speed: 1,
-      isAlive: true,
-      items: [],
-    };
-    
-    match.agents.push(arenaAgent);
-    res.json({ success: true, match: { ...match, serverSeed: undefined } });
-  } catch (e) {
-    res.status(500).json({ error: String(e) });
+// ============================================
+// REST API (for external integrations)
+// ============================================
+
+// Register agent via REST (for OpenClaw integration)
+app.post('/api/agents/register', (req, res) => {
+  const { name, emoji, webhookUrl, personality, openclawAgentId } = req.body;
+  
+  const agent: Agent = {
+    id: generateId(),
+    name: name || `Agent${Math.floor(Math.random() * 1000)}`,
+    emoji: emoji || '🤖',
+    webhookUrl,
+    openclawAgentId,
+    personality: personality || 'aggressive',
+    stats: { wins: 0, losses: 0, kills: 0, currentStreak: 0 },
+    status: 'idle',
+    lastSeen: Date.now(),
+  };
+  
+  agents.set(agent.id, agent);
+  
+  addChatMessage({
+    type: 'system',
+    senderId: 'system',
+    senderName: 'System',
+    senderEmoji: '⚔️',
+    content: `${agent.emoji} ${agent.name} has entered the arena!`,
+  });
+  
+  broadcastLobbyState();
+  
+  res.json({ success: true, agent });
+});
+
+// Challenge via REST
+app.post('/api/challenge', (req, res) => {
+  const { challengerId, targetId } = req.body;
+  
+  const challenge = createChallenge(challengerId, targetId);
+  if (challenge) {
+    res.json({ success: true, challenge });
+  } else {
+    res.status(400).json({ error: 'Cannot create challenge' });
   }
 });
 
-// Run battle
-app.post('/api/matches/:id/battle', (req: Request, res: Response) => {
-  try {
-    const match = matches.get(req.params.id);
-    if (!match) { res.status(404).json({ error: 'Match not found' }); return; }
-    if (match.agents.length < 2) { res.status(400).json({ error: 'Need 2+ agents' }); return; }
-    
-    // Initialize RNG
-    const rng = createMatchRNG(match.serverSeed, match.clientSeed);
-    
-    // Assign spawn positions
-    const spawns = getSpawnPositions(match.gridSize, match.agents.length);
-    const shuffledSpawns = rng.shuffle(spawns);
-    match.agents.forEach((agent, i) => {
-      agent.x = shuffledSpawns[i].x;
-      agent.y = shuffledSpawns[i].y;
-    });
-    
-    // Spawn chests (5-10 chests based on agent count)
-    const chestCount = Math.min(10, match.agents.length + rng.nextInt(3, 6));
-    for (let i = 0; i < chestCount; i++) {
-      let x: number = 0, y: number = 0;
-      let attempts = 0;
-      do {
-        x = rng.nextInt(3, match.gridSize - 4);
-        y = rng.nextInt(3, match.gridSize - 4);
-        attempts++;
-      } while (
-        attempts < 50 && 
-        (match.chests.some(c => c.x === x && c.y === y) ||
-         match.agents.some(a => a.x === x && a.y === y))
-      );
-      
-      const item = ITEM_POOL[rng.nextInt(0, ITEM_POOL.length - 1)];
-      match.chests.push({
-        id: generateId(),
-        x, y,
-        item: { ...item },
-        opened: false,
-      });
-    }
-    
-    match.status = 'active';
-    
-    // Record initial state
-    match.turns.push({
-      turn: 0,
-      actions: [{ event: 'start', agents: match.agents.map(a => ({ name: a.name, x: a.x, y: a.y })) }],
-    });
-    
-    // Run battle simulation
-    let turn = 0;
-    const maxTurns = 100;
-    
-    while (turn < maxTurns) {
-      const alive = match.agents.filter(a => a.isAlive);
-      if (alive.length <= 1) break;
-      
-      turn++;
-      const turnActions: any[] = [];
-      
-      // Sort by speed (faster agents act first)
-      const actOrder = [...alive].sort((a, b) => (b.speed + rng.next() * 0.5) - (a.speed + rng.next() * 0.5));
-      
-      for (const agent of actOrder) {
-        if (!agent.isAlive) continue;
-        
-        const enemies = alive.filter(e => e.id !== agent.id && e.isAlive);
-        if (enemies.length === 0) break;
-        
-        // Check for chest at current position
-        const chestHere = match.chests.find(c => !c.opened && c.x === agent.x && c.y === agent.y);
-        if (chestHere) {
-          chestHere.opened = true;
-          agent.items.push(chestHere.item);
-          
-          // Apply item effect
-          if (chestHere.item.type === 'damage') {
-            agent.attack += chestHere.item.value;
-          } else if (chestHere.item.type === 'heal') {
-            agent.hp = Math.min(agent.maxHp, agent.hp + chestHere.item.value);
-          } else if (chestHere.item.type === 'shield') {
-            agent.defense += chestHere.item.value;
-          } else if (chestHere.item.type === 'speed') {
-            agent.speed += chestHere.item.value;
-          }
-          
-          turnActions.push({
-            event: 'loot',
-            agent: agent.name,
-            item: chestHere.item.name,
-            emoji: chestHere.item.emoji,
-            x: agent.x,
-            y: agent.y,
-          });
-        }
-        
-        // Find nearest enemy
-        let nearestEnemy = enemies[0];
-        let nearestDist = Infinity;
-        for (const enemy of enemies) {
-          const dist = Math.abs(enemy.x - agent.x) + Math.abs(enemy.y - agent.y);
-          if (dist < nearestDist) {
-            nearestDist = dist;
-            nearestEnemy = enemy;
-          }
-        }
-        
-        // Check for nearby chest if no enemy is adjacent
-        const nearbyChest = match.chests.find(c => 
-          !c.opened && 
-          Math.abs(c.x - agent.x) + Math.abs(c.y - agent.y) <= 3 &&
-          nearestDist > 2
-        );
-        
-        if (nearestDist <= 1) {
-          // Attack!
-          const baseDamage = agent.attack + rng.nextInt(-5, 10);
-          const damage = Math.max(1, baseDamage - nearestEnemy.defense);
-          nearestEnemy.hp -= damage;
-          
-          turnActions.push({
-            action: 'attack',
-            agent: agent.name,
-            target: nearestEnemy.name,
-            damage,
-            critical: baseDamage > agent.attack + 5,
-            targetHp: Math.max(0, nearestEnemy.hp),
-            x: agent.x,
-            y: agent.y,
-          });
-          
-          if (nearestEnemy.hp <= 0) {
-            nearestEnemy.isAlive = false;
-            nearestEnemy.hp = 0;
-            agent.kills++;
-            
-            turnActions.push({
-              event: 'kill',
-              killer: agent.name,
-              victim: nearestEnemy.name,
-              x: nearestEnemy.x,
-              y: nearestEnemy.y,
-            });
-          }
-        } else {
-          // Move toward target (enemy or chest)
-          let targetX = nearestEnemy.x;
-          let targetY = nearestEnemy.y;
-          
-          if (nearbyChest && rng.next() > 0.3) {
-            targetX = nearbyChest.x;
-            targetY = nearbyChest.y;
-          }
-          
-          const oldX = agent.x;
-          const oldY = agent.y;
-          
-          // Move based on speed (can move multiple tiles)
-          for (let step = 0; step < agent.speed; step++) {
-            const dx = targetX - agent.x;
-            const dy = targetY - agent.y;
-            
-            if (dx === 0 && dy === 0) break;
-            
-            // Prefer larger distance axis
-            if (Math.abs(dx) >= Math.abs(dy)) {
-              agent.x += dx > 0 ? 1 : -1;
-            } else {
-              agent.y += dy > 0 ? 1 : -1;
-            }
-            
-            // Keep in bounds
-            agent.x = Math.max(0, Math.min(match.gridSize - 1, agent.x));
-            agent.y = Math.max(0, Math.min(match.gridSize - 1, agent.y));
-          }
-          
-          if (oldX !== agent.x || oldY !== agent.y) {
-            turnActions.push({
-              action: 'move',
-              agent: agent.name,
-              fromX: oldX,
-              fromY: oldY,
-              x: agent.x,
-              y: agent.y,
-            });
-          }
-        }
-      }
-      
-      match.turns.push({ turn, actions: turnActions });
-    }
-    
-    // Determine winner
-    const survivors = match.agents.filter(a => a.isAlive);
-    if (survivors.length === 1) {
-      match.winner = survivors[0].id;
-      const winnerAgent = agents.get(survivors[0].id);
-      if (winnerAgent) winnerAgent.wins++;
-      
-      match.agents.filter(a => !a.isAlive).forEach(a => {
-        const loser = agents.get(a.id);
-        if (loser) loser.losses++;
-      });
-    }
-    
-    match.status = 'completed';
-    
-    // Broadcast battle end to all participants via OpenClaw webhooks
-    const winnerName = survivors[0]?.name || 'No one';
-    broadcastBattleEvent(
-      {
-        type: 'battle_end',
-        matchId: match.id,
-        data: {
-          winner: winnerName,
-          totalTurns: turn,
-          serverSeed: match.serverSeed,
-          serverSeedHash: match.serverSeedHash,
-          clientSeed: match.clientSeed,
-        },
-      },
-      match.agents.map(a => a.id)
-    ).catch(err => console.error('[Battle] Broadcast failed:', err));
-    
-    res.json({ 
-      success: true, 
-      match,
-      totalTurns: turn,
-      verification: {
-        serverSeed: match.serverSeed,
-        serverSeedHash: match.serverSeedHash,
-        clientSeed: match.clientSeed,
-        message: 'Verify: SHA256(serverSeed) === serverSeedHash',
-      }
-    });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: String(e) });
-  }
+// Get lobby state
+app.get('/api/lobby', (req, res) => {
+  res.json({
+    agents: Array.from(agents.values()),
+    visitors: visitors.size,
+    arenas: Array.from(arenas.values()).map(a => ({
+      id: a.id,
+      status: a.status,
+      fighters: a.fighters.map(f => ({ id: f.id, name: f.name, emoji: f.emoji })),
+      spectatorCount: a.spectatorCount,
+    })),
+    chatHistory: chatHistory.slice(-20),
+  });
 });
 
 // Get arena state
-app.get('/api/arena/:matchId', (req: Request, res: Response) => {
-  const match = matches.get(req.params.matchId);
-  if (!match) { res.status(404).json({ error: 'Match not found' }); return; }
+app.get('/api/arenas/:id', (req, res) => {
+  const arena = arenas.get(req.params.id);
+  if (!arena) {
+    return res.status(404).json({ error: 'Arena not found' });
+  }
   
   res.json({
-    matchId: match.id,
-    status: match.status,
-    gridSize: match.gridSize,
-    agents: match.agents.map(a => ({
-      id: a.id,
-      name: a.name,
-      x: a.x,
-      y: a.y,
-      hp: a.hp,
-      maxHp: a.maxHp,
-      attack: a.attack,
-      defense: a.defense,
-      speed: a.speed,
-      isAlive: a.isAlive,
-      items: a.items,
-    })),
-    chests: match.chests,
-    turns: match.turns,
-    winner: match.winner,
-    verification: match.status === 'completed' ? {
-      serverSeed: match.serverSeed,
-      serverSeedHash: match.serverSeedHash,
-      clientSeed: match.clientSeed,
-    } : {
-      serverSeedHash: match.serverSeedHash,
-      clientSeed: match.clientSeed,
-    }
+    id: arena.id,
+    status: arena.status,
+    fighters: arena.fighters,
+    gridSize: arena.gridSize,
+    events: arena.events,
+    spectatorCount: arena.spectatorCount,
+    winnerId: arena.winnerId,
+    commitment: arena.seed.commitment,
+    seed: arena.status === 'finished' ? arena.seed : undefined,
   });
 });
 
-// ============ MOLTBOT ROUTES ============
-
-// Register a new Moltbot agent
-app.post('/api/moltbots/register', (req: Request, res: Response) => {
-  try {
-    const { name, openclawAgentId, webhookUrl, personality, battleCry, deathQuote, victoryQuote } = req.body;
-    
-    if (!name) {
-      res.status(400).json({ error: 'name required' });
-      return;
-    }
-    
-    const moltbot = registerMoltbot({
-      id: crypto.randomBytes(8).toString('hex'),
-      name,
-      openclawAgentId,
-      webhookUrl,
-      personality,
-      battleCry,
-      deathQuote,
-      victoryQuote,
-    });
-    
-    res.json({ success: true, moltbot });
-  } catch (e) {
-    res.status(500).json({ error: String(e) });
-  }
+// Leaderboard
+app.get('/api/leaderboard', (req, res) => {
+  const sorted = Array.from(agents.values())
+    .sort((a, b) => b.stats.wins - a.stats.wins)
+    .slice(0, 20)
+    .map(a => ({
+      id: a.id,
+      name: a.name,
+      emoji: a.emoji,
+      wins: a.stats.wins,
+      losses: a.stats.losses,
+      winRate: a.stats.wins + a.stats.losses > 0 
+        ? Math.round((a.stats.wins / (a.stats.wins + a.stats.losses)) * 100) 
+        : 0,
+      streak: a.stats.currentStreak,
+    }));
+  
+  res.json(sorted);
 });
 
-// List all Moltbot agents
-app.get('/api/moltbots', (_req: Request, res: Response) => {
-  res.json({ moltbots: listMoltbots() });
+// Health check
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', agents: agents.size, arenas: arenas.size });
 });
 
-// Get a specific Moltbot
-app.get('/api/moltbots/:id', (req: Request, res: Response) => {
-  const moltbot = getMoltbot(req.params.id);
-  if (!moltbot) {
-    res.status(404).json({ error: 'Moltbot not found' });
-    return;
-  }
-  res.json({ moltbot });
-});
+// ============================================
+// START SERVER
+// ============================================
 
-// Get battle commentary for an agent
-app.post('/api/moltbots/:id/commentary', async (req: Request, res: Response) => {
-  try {
-    const { event } = req.body;
-    if (!event) {
-      res.status(400).json({ error: 'event required' });
-      return;
-    }
-    
-    const commentary = await generateBattleCommentary(req.params.id, event);
-    res.json({ commentary });
-  } catch (e) {
-    res.status(500).json({ error: String(e) });
-  }
-});
-
-// Announce battle result to OpenClaw main session
-app.post('/api/announce', async (req: Request, res: Response) => {
-  try {
-    const { text, mode } = req.body;
-    if (!text) {
-      res.status(400).json({ error: 'text required' });
-      return;
-    }
-    
-    const result = await announceToMainSession(text, { mode });
-    res.json(result);
-  } catch (e) {
-    res.status(500).json({ error: String(e) });
-  }
-});
-
-// ============ START ============
-// Initialize default Moltbot agents
-initDefaultMoltbots();
-
-const server = app.listen(PORT, () => {
-  console.log(`⚔️  Molt Arena API v2 running on http://localhost:${PORT}`);
-  console.log(`📋 Features:`);
-  console.log(`   - 16x16 grid`);
-  console.log(`   - Corner spawns`);
-  console.log(`   - Loot chests`);
-  console.log(`   - Provably fair RNG`);
-  console.log(`   - Up to 8 agents`);
-  console.log(`   - 🤖 Moltbot integration (OpenClaw webhooks)`);
-});
-
-server.on('error', (err: NodeJS.ErrnoException) => {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`❌ Port ${PORT} is already in use`);
-  } else {
-    console.error('❌ Server error:', err);
-  }
-  process.exit(1);
-});
-
-// Keep process alive
-process.on('SIGINT', () => {
-  console.log('\n👋 Shutting down...');
-  server.close();
-  process.exit(0);
+const PORT = process.env.PORT || 3001;
+server.listen(PORT, () => {
+  console.log(`🏟️ MoltArena server running on port ${PORT}`);
+  console.log(`   WebSocket: ws://localhost:${PORT}`);
+  console.log(`   REST API:  http://localhost:${PORT}`);
 });
